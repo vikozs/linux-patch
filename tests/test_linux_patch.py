@@ -219,3 +219,158 @@ def test_report_neutralizes_formula_injection(tmp_path):
     lp.write_report(str(out), plan)
     from xlsx_safe import verify
     assert verify(str(out)) == {}
+
+
+# --- apply safety -----------------------------------------------------------
+
+BOOT = "11111111-old"
+
+
+def _fake_host(tmp_path, check_rc=100, install_rc=0, new_txn=True):
+    """Stub dnf, systemctl and nohup so generated scripts can really run."""
+    count = tmp_path / "installed"
+    (tmp_path / "dnf").write_text("""#!/bin/bash
+case "$*" in
+  *check-update*) echo "openssl.x86_64 3.0 repo"; echo "repo down" >&2; exit %d ;;
+  *history*) [ -e %s ] && echo " 48 | x" || echo " 47 | x" ;;
+  *update*) %s exit %d ;;
+esac
+""" % (check_rc, count, "touch %s;" % count if new_txn else "", install_rc))
+    (tmp_path / "nohup").write_text("#!/bin/sh\ntouch %s/rebooted\n" % tmp_path)
+    for t in ("dnf", "nohup"):
+        (tmp_path / t).chmod(0o755)
+
+
+def _run_locally(script, tmp_path):
+    import subprocess
+    env = dict(os.environ, PATH="%s:%s" % (tmp_path, os.environ["PATH"]))
+    out = subprocess.run(["bash"], input=script + "\nwait\n", text=True, env=env,
+                         capture_output=True, cwd=str(tmp_path))
+    return Result("h", ok=True, stdout=out.stdout)
+
+
+@pytest.mark.parametrize("name", ["$(touch pwned)", "`touch pwned`"])
+def test_install_script_never_executes_a_name(tmp_path, name):
+    _fake_host(tmp_path)
+    _run_locally(lp.build_install_script([name], False, False), tmp_path)
+    assert not (tmp_path / "pwned").exists()
+
+
+@pytest.mark.parametrize("kw,reboots", [
+    ({}, True), ({"install_rc": 1}, False), ({"new_txn": False}, False),
+    ({"check_rc": 1}, False)])
+def test_reboot_only_after_a_real_successful_install(tmp_path, kw, reboots):
+    _fake_host(tmp_path, **kw)
+    res = _run_locally(lp.build_install_script(["openssl"], False, True), tmp_path)
+    out = lp.parse_apply_result(res, [{"name": "openssl"}])
+    assert (tmp_path / "rebooted").exists() is reboots
+    assert out["rebooted"] is reboots
+    assert out["status"] == ("failed" if "install_rc" in kw or "check_rc" in kw
+                             else "applied")
+
+
+def test_discover_reports_check_update_failure(tmp_path):
+    _fake_host(tmp_path, check_rc=1)
+    rec = lp.host_record(_run_locally(lp.DISCOVER_SCRIPT, tmp_path))
+    assert rec["reachable"] is False
+    assert "rc 1" in rec["error"] and "repo down" in rec["error"]
+
+
+def test_discover_accepts_rc_100(tmp_path):
+    _fake_host(tmp_path, check_rc=100)
+    rec = lp.host_record(_run_locally(lp.DISCOVER_SCRIPT, tmp_path))
+    assert rec["reachable"] is True and rec["counts"]["total"] == 1
+
+
+@pytest.mark.parametrize("nevra,name", [
+    ("java-17-openjdk-1:17.0.10.0.7-2.el9.x86_64", "java-17-openjdk"),
+    ("java-17-openjdk.x86_64", "java-17-openjdk"),
+    ("openssl-libs-1:3.0.7-25.el9_3.x86_64", "openssl-libs"),
+    ("kernel-5.14.0-362.el9.x86_64", "kernel"),
+    ("openssl.x86_64", "openssl")])
+def test_parse_security_nevra(nevra, name):
+    assert list(lp.parse_security(["RHSA-1|Important/Sec.|" + nevra])) == [name]
+
+
+def test_wait_for_host_needs_a_new_boot_id(monkeypatch):
+    answers = iter([Result("h", ok=True, stdout=BOOT + "\n"),
+                    Result("h", ok=False, error="refused"),
+                    Result("h", ok=True, stdout="22222222-new\n")])
+    calls = []
+
+    def fake(*a):
+        calls.append(a)
+        return next(answers)
+    monkeypatch.setattr(lp, "run_one", fake)
+    monkeypatch.setattr(lp.time, "sleep", lambda s: None)
+    assert lp.wait_for_host({}, lp.SSHConfig(), BOOT) is True
+    assert len(calls) == 3
+
+
+def test_wait_for_host_without_boot_id_fails(monkeypatch):
+    monkeypatch.setattr(lp, "run_one", lambda *a: pytest.fail("must not probe"))
+    assert lp.wait_for_host({}, lp.SSHConfig(), None) is False
+
+
+def _host(name):
+    return {"target": name, "user": None, "port": None}
+
+
+def _apply(monkeypatch, tmp_path, labels, hosts, answer, security_only=False,
+           reboot=False, back=True):
+    import argparse
+    seen = []
+
+    def fake(host, script, cfg):
+        seen.append((host, script, cfg.cmd_timeout))
+        return answer
+    monkeypatch.setattr(lp, "run_one", fake)
+    monkeypatch.setattr(lp, "wait_for_host", lambda *a, **k: back)
+    recs = [lp.host_record(Result(x, ok=True, stdout=fixture("discover_web01.txt")))
+            for x in labels]
+    args = argparse.Namespace(security=False, reboot=reboot, force=True,
+                              reboot_timeout=1, install_timeout=3600,
+                              results=str(tmp_path / "r.json"))
+    res = lp.do_apply(lp.build_plan(recs, security_only), hosts,
+                      lp.SSHConfig(cmd_timeout=300), args)
+    return res, seen
+
+
+OK_REBOOT = Result("h", ok=True, stdout=(
+    "===BOOTID===\nold\n===PRECHECK===\nopenssl.x86_64\n===INSTALL===\n"
+    "install_rc=0\n===TXN===\n5\n===REBOOT-SCHEDULED===\n===END===\n"))
+
+
+def test_apply_stops_when_a_host_does_not_return(monkeypatch, tmp_path):
+    res, seen = _apply(monkeypatch, tmp_path, ["a", "b", "c"],
+                       [_host(x) for x in "abc"], OK_REBOOT, reboot=True,
+                       back=False)
+    assert len(seen) == 1
+    assert [r["status"] for r in res] == ["reboot_timeout", "not_attempted",
+                                          "not_attempted"]
+
+
+def test_apply_stops_reboot_run_on_install_timeout(monkeypatch, tmp_path):
+    res, seen = _apply(monkeypatch, tmp_path, ["a", "b"],
+                       [_host("a"), _host("b")],
+                       Result("a", error="timed out after 3600s"), reboot=True)
+    assert [r["status"] for r in res] == ["unknown_timeout", "not_attempted"]
+    assert seen[0][2] == 3600
+
+
+def test_apply_never_connects_outside_the_host_list(monkeypatch, tmp_path):
+    res, seen = _apply(monkeypatch, tmp_path, ["a", "b"], [_host("b")], OK_REBOOT)
+    assert [h["target"] for h, _, _ in seen] == ["b"]
+    assert res[0]["status"] == "not_in_hosts"
+
+
+def test_apply_matches_host_written_with_user_and_port(monkeypatch, tmp_path):
+    host = {"target": "web01", "user": "admin", "port": "2222"}
+    _, seen = _apply(monkeypatch, tmp_path, ["admin@web01:2222"], [host], OK_REBOOT)
+    assert seen[0][0] == host
+
+
+def test_security_only_plan_stays_security_only(monkeypatch, tmp_path):
+    _, seen = _apply(monkeypatch, tmp_path, ["a"], [_host("a")], OK_REBOOT,
+                     security_only=True)
+    assert "--security" in seen[0][1] and "vim-minimal" not in seen[0][1]

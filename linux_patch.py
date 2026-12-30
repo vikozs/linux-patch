@@ -35,6 +35,7 @@ version control — see .gitignore.
 
 import argparse
 import concurrent.futures as cf
+import copy
 import datetime as _dt
 import json
 import re
@@ -43,8 +44,8 @@ import time
 
 from ssh_exec import SSHConfig, host_label, parse_hosts, run_fleet, run_one
 
-__version__ = "1.0.0"
-BUILD = "2026-07-31.initial"
+__version__ = "1.1.0"
+BUILD = "2026-12-30.1.1.0"
 
 PLAN_SCHEMA = "linux-patch.update-plan"
 RESULT_SCHEMA = "linux-patch.patch-result"
@@ -68,10 +69,18 @@ echo "distro=$( (. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME") || echo u
 echo "pm=$PM"
 echo "===UPDATES==="
 # columns: name.arch  version-release  repo  (exit 100 = updates present)
-$PM -q check-update 2>/dev/null | awk 'NF>=3 && $1 !~ /^Obsoleting|^Last|^Security/ {print $1"|"$2"|"$3}'
+pending=$($PM -q check-update 2>/dev/null); check_rc=$?
+printf '%s\n' "$pending" | awk 'NF>=3 && $1 !~ /^Obsoleting|^Last|^Security/ {print $1"|"$2"|"$3}'
 echo "===SECURITY==="
 # advisory  severity/type  package.arch
-$PM -q updateinfo list security 2>/dev/null | awk 'NF>=3 {print $1"|"$2"|"$3}'
+advisories=$($PM -q updateinfo list security 2>/dev/null); secinfo_rc=$?
+printf '%s\n' "$advisories" | awk 'NF>=3 {print $1"|"$2"|"$3}'
+echo "===CHECK==="
+echo "check_rc=$check_rc"
+echo "secinfo_rc=$secinfo_rc"
+if [ "$check_rc" -ne 0 ] && [ "$check_rc" -ne 100 ]; then
+  echo "check_err=$($PM -q check-update 2>&1 >/dev/null | tail -n 3 | tr '\n' ' ')"
+fi
 echo "===REBOOT==="
 if command -v needs-restarting >/dev/null 2>&1; then
   if needs-restarting -r >/dev/null 2>&1; then echo "reboot_required=0"; else echo "reboot_required=1"; fi
@@ -92,6 +101,10 @@ def build_install_script(packages, security_only, do_reboot):
     the plan and what is still pending, records the resulting transaction id,
     and (optionally) schedules a reboot AFTER emitting output so the report is
     captured before the host drops.
+
+    The reboot runs only when the install succeeded and produced a new
+    transaction. boot_id is reported so the caller can prove the host really
+    went down and came back.
     """
     sec = "--security " if security_only else ""
     # Space-joined, shell-quoted package names.
@@ -101,25 +114,38 @@ def build_install_script(packages, security_only, do_reboot):
         # nohup so the reboot survives our ssh channel closing; delay lets our
         # stdout flush and the ssh session return cleanly first.
         reboot = (
-            '\necho "===REBOOT-SCHEDULED==="\n'
-            'nohup sh -c "sleep 3; systemctl reboot" >/dev/null 2>&1 &\n'
+            '\nif [ "$install_rc" -eq 0 ] && [ "$txn_after" != "$txn_before" ]; then\n'
+            '  echo "===REBOOT-SCHEDULED==="\n'
+            '  nohup sh -c "sleep 3; systemctl reboot" >/dev/null 2>&1 &\n'
+            'fi'
         )
+    if pkgs:
+        install = ("  $PM -y %supdate %s 2>&1\n  install_rc=$?" % (sec, pkgs))
+    else:
+        install = '  install_rc=0\n  echo "nothing to do"'
     return r"""
 set -u
 PM=dnf; command -v dnf >/dev/null 2>&1 || PM=yum
+last_txn() { $PM -q history list 2>/dev/null | awk '/^ *[0-9]+ / {print $1; exit}'; }
+echo "===BOOTID==="
+cat /proc/sys/kernel/random/boot_id 2>/dev/null
 echo "===PRECHECK==="
 # still-pending set, live
-$PM -q check-update 2>/dev/null | awk 'NF>=3 && $1 !~ /^Obsoleting|^Last/ {print $1}'
+pending=$($PM -q check-update 2>/dev/null); check_rc=$?
+printf '%%s\n' "$pending" | awk 'NF>=3 && $1 !~ /^Obsoleting|^Last/ {print $1}'
+txn_before=$(last_txn)
 echo "===INSTALL==="
-if [ -n "%(pkgs)s" ]; then
-  $PM -y %(sec)supdate %(pkgs)s 2>&1
-  echo "install_rc=$?"
+if [ "$check_rc" -eq 0 ] || [ "$check_rc" -eq 100 ]; then
+%(install)s
 else
-  echo "install_rc=0"
-  echo "nothing to do"
+  install_rc=1
+  echo "check-update failed (rc $check_rc), nothing installed"
+  $PM -q check-update 2>&1 >/dev/null | tail -n 3
 fi
+echo "install_rc=$install_rc"
 echo "===TXN==="
-$PM -q history list 2>/dev/null | awk '/^ *[0-9]+ / {print $1; exit}'
+txn_after=$(last_txn)
+echo "$txn_after"
 echo "===POSTREBOOT==="
 if command -v needs-restarting >/dev/null 2>&1; then
   if needs-restarting -r >/dev/null 2>&1; then echo "reboot_required=0"; else echo "reboot_required=1"; fi
@@ -127,7 +153,7 @@ else
   echo "reboot_required=unknown"
 fi%(reboot)s
 echo "===END==="
-""" % {"pkgs": pkgs, "sec": sec, "reboot": reboot}
+""" % {"install": install, "reboot": reboot}
 
 
 def build_rollback_script(txn):
@@ -139,6 +165,9 @@ $PM -y history undo %(txn)s 2>&1
 echo "rollback_rc=$?"
 echo "===END==="
 """ % {"txn": _shquote(str(txn))}
+
+
+RPM_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._+-]*")
 
 
 def _shquote(s):
@@ -158,7 +187,7 @@ def split_sections(stdout):
     """
     out = {}
     cur = None
-    for line in stdout.splitlines():
+    for line in stdout.split("\n"):     # splitlines() also breaks on \f, U+0085...
         m = re.match(r"^===([A-Z-]+)===$", line.strip())
         if m:
             name = m.group(1)
@@ -211,8 +240,11 @@ def parse_security(lines):
         adv, sev, pkg = (p.strip() for p in parts)
         sev = sev.split("/", 1)[0]
         name = pkg.rsplit(".", 1)[0] if "." in pkg else pkg
-        # strip epoch:version-release if updateinfo emitted the full nevra
-        name = re.split(r"-\d", name, 1)[0]
+        # Strip [epoch:]version-release from a full nevra. Work from the right:
+        # names such as java-17-openjdk contain "-<digit>" themselves.
+        m = re.match(r"(.+)-\d[^-]*-\d[^-]*$", name)
+        if m:
+            name = m.group(1)
         out[name] = (adv, sev)
     return out
 
@@ -235,12 +267,20 @@ def parse_history_id(lines):
 
 def host_record(res):
     """Turn one discover Result into a per-host plan record."""
-    if not res.ok:
-        return {"host": res.host, "reachable": False, "error": res.error,
+    def failed(error):
+        return {"host": res.host, "reachable": False, "error": error,
                 "facts": {}, "updates": [], "reboot_required": None,
                 "counts": {"total": 0, "security": 0}}
+
+    if not res.ok:
+        return failed(res.error)
     sec = split_sections(res.stdout)
     facts = parse_facts(sec.get("FACTS", []))
+    check = parse_facts(sec.get("CHECK", []))
+    if check.get("check_rc", "0") not in ("0", "100"):
+        # Zero updates here would read as "fully patched". It is unknown.
+        return failed("check-update failed (rc %s): %s" % (
+            check["check_rc"], check.get("check_err") or "no detail"))
     updates = parse_updates(sec.get("UPDATES", []))
     secmap = parse_security(sec.get("SECURITY", []))
     for u in updates:
@@ -254,6 +294,7 @@ def host_record(res):
         "hostname": facts.get("hostname", res.host),
         "reachable": True,
         "error": None,
+        "security_unknown": check.get("secinfo_rc", "0") != "0",
         "facts": facts,
         "reboot_required": parse_reboot(sec.get("REBOOT", [])),
         "last_txn": parse_history_id(sec.get("HISTORY", [])),
@@ -271,7 +312,9 @@ def parse_apply_result(res, planned):
     """
     if not res.ok:
         return {"host": res.host, "reachable": False, "error": res.error,
-                "status": "unreachable", "applied": [], "skipped_current": [],
+                "status": ("unknown_timeout"
+                           if (res.error or "").startswith("timed out")
+                           else "unreachable"), "applied": [], "skipped_current": [],
                 "txn": None, "reboot_required": None, "rebooted": False}
     sec = split_sections(res.stdout)
     live_pending = {l.strip() for l in sec.get("PRECHECK", []) if l.strip()}
@@ -289,14 +332,15 @@ def parse_apply_result(res, planned):
             rc = int(m.group(1))
     txn = parse_history_id(sec.get("TXN", []))
     reboot_req = parse_reboot(sec.get("POSTREBOOT", []))
-    rebooted = "REBOOT-SCHEDULED" in res.stdout
+    rebooted = "REBOOT-SCHEDULED" in sec
+    boot_id = next((l.strip() for l in sec.get("BOOTID", []) if l.strip()), None)
     status = "applied" if rc == 0 else "failed"
     if rc == 0 and not eligible:
         status = "already_current"
     return {"host": res.host, "reachable": True, "error": None,
             "status": status, "applied": eligible, "skipped_current": already,
             "install_rc": rc, "txn": txn, "reboot_required": reboot_req,
-            "rebooted": rebooted,
+            "rebooted": rebooted, "boot_id": boot_id,
             "detail": "\n".join(install).strip()[:4000]}
 
 
@@ -537,42 +581,82 @@ def _confirm(prompt, force):
         return False
 
 
-def wait_for_host(host, cfg, timeout=600, interval=10):
-    """Poll until the host answers a trivial command, or timeout."""
+def wait_for_host(host, cfg, old_boot_id, timeout=600, interval=10):
+    """Poll until the host answers with a NEW boot id, or timeout.
+
+    Answering alone proves nothing: the reboot is delayed a few seconds, so the
+    old kernel is still up when the first probe lands.
+    """
+    if not old_boot_id:
+        return False
     deadline = time.time() + timeout
     probe = SSHConfig(user=cfg.user, port=cfg.port, identity=cfg.identity,
                       escalate="none", host_key_checking=cfg.host_key_checking,
                       ssh_opts=cfg.ssh_opts, connect_timeout=8, cmd_timeout=15)
     probe.ssh_pass = cfg.ssh_pass
     while time.time() < deadline:
-        r = run_one(host, "echo up", probe)
-        if r.ok and "up" in r.stdout:
+        r = run_one(host, "cat /proc/sys/kernel/random/boot_id", probe)
+        lines = r.stdout.split() if r.ok else []
+        if lines and lines[-1] != old_boot_id:
             return True
         time.sleep(interval)
     return False
 
 
+def _untouched(rec, status, error=None):
+    return {"host": rec["host"], "reachable": None, "error": error,
+            "status": status, "applied": [], "skipped_current": [],
+            "txn": None, "reboot_required": None, "rebooted": False}
+
+
 def do_apply(plan, hosts, cfg, args):
+    # A plan made with `discover --security` stays security-only.
+    security = bool(args.security
+                    or plan.get("options", {}).get("security_only"))
     say("linux-patch %s [build %s] — apply%s%s"
-        % (__version__, BUILD, ", security-only" if args.security else "",
+        % (__version__, BUILD, ", security-only" if security else "",
            ", reboot" if args.reboot else ""))
-    by_target = {h["target"]: h for h in hosts}
+    by_label = {host_label(h): h for h in hosts}
+    install_cfg = copy.copy(cfg)
+    install_cfg.cmd_timeout = max(cfg.cmd_timeout, args.install_timeout)
     results = []
     reboot_aborted = False
     for rec in plan["hosts"]:
         if not rec["reachable"]:
             continue
-        host = by_target.get(rec["host"]) or {"target": rec["host"],
-                                              "user": None, "port": None}
+        if reboot_aborted:
+            results.append(_untouched(rec, "not_attempted",
+                                      "an earlier host did not come back"))
+            continue
+        host = by_label.get(rec["host"])
+        if host is None:
+            # -H is the boundary: never connect to a host only the plan names.
+            say("  %-40s skipped: not in the -H host list" % rec["host"])
+            results.append(_untouched(rec, "not_in_hosts",
+                                      "not in the -H host list"))
+            continue
         planned = rec["updates"]
-        if args.security:
+        if security and rec.get("security_unknown"):
+            say("  %-40s FAILED: advisory data was unavailable at discover"
+                % rec["hostname"])
+            results.append(_untouched(rec, "failed",
+                                      "security advisory data unavailable"))
+            continue
+        bad = [u["name"] for u in planned if not RPM_NAME.fullmatch(u["name"])]
+        if bad:
+            say("  %-40s FAILED: invalid package name in plan: %r"
+                % (rec["hostname"], bad[0]))
+            results.append(_untouched(rec, "failed",
+                                      "invalid package name in plan"))
+            continue
+        if security:
             planned = [u for u in planned if u.get("security")]
         if not planned:
             say("  %-40s nothing to apply" % rec["hostname"])
             continue
         prompt = ("  Apply %d update(s) to %s%s?"
                   % (len(planned), rec["hostname"],
-                     " + reboot" if args.reboot and not reboot_aborted else ""))
+                     " + reboot" if args.reboot else ""))
         if not _confirm(prompt, args.force):
             results.append({"host": rec["host"], "reachable": True,
                             "status": "skipped", "applied": [],
@@ -580,22 +664,27 @@ def do_apply(plan, hosts, cfg, args):
                             "reboot_required": None, "rebooted": False})
             say("    skipped")
             continue
-        do_reboot = bool(args.reboot) and not reboot_aborted
+        do_reboot = bool(args.reboot)
         script = build_install_script([p["name"] for p in planned],
-                                      args.security, do_reboot)
-        res = run_one(host, script, cfg)
+                                      security, do_reboot)
+        res = run_one(host, script, install_cfg)
         out = parse_apply_result(res, planned)
         results.append(out)
         say("    %s: %s" % (rec["hostname"], out["status"]))
         if do_reboot and out.get("rebooted"):
             say("    waiting for %s to return..." % rec["hostname"])
-            if wait_for_host(host, cfg, timeout=args.reboot_timeout):
+            if wait_for_host(host, cfg, out["boot_id"], timeout=args.reboot_timeout):
                 say("    %s is back" % rec["hostname"])
             else:
                 reboot_aborted = True
                 out["status"] = "reboot_timeout"
-                say("    %s did not return in %ds — aborting further reboots"
+                say("    %s did not return in %ds, stopping, remaining hosts untouched"
                     % (rec["hostname"], args.reboot_timeout))
+        elif do_reboot and out["status"] == "unknown_timeout":
+            # The install may still be running and may still reboot the host.
+            reboot_aborted = True
+            say("    %s timed out in an unknown state, stopping, remaining "
+                "hosts untouched" % rec["hostname"])
     _write_results(args.results, plan, results, mode="apply")
     _summarize_apply(results)
     return results
@@ -604,7 +693,8 @@ def do_apply(plan, hosts, cfg, args):
 def do_rollback(host_target, txn, hosts, cfg, args):
     say("linux-patch %s [build %s] — rollback txn %s on %s"
         % (__version__, BUILD, txn, host_target))
-    host = next((h for h in hosts if h["target"] == host_target),
+    host = next((h for h in hosts
+                 if host_target in (host_label(h), h["target"])),
                 {"target": host_target, "user": None, "port": None})
     if not _confirm("  Undo transaction %s on %s?" % (txn, host_target), args.force):
         say("  aborted")
@@ -645,7 +735,12 @@ def _summarize_apply(results):
     c = Counter(r["status"] for r in results)
     say("\nApplied: %d  already-current: %d  skipped: %d  failed: %d"
         % (c.get("applied", 0), c.get("already_current", 0),
-           c.get("skipped", 0), c.get("failed", 0) + c.get("reboot_timeout", 0)))
+           c.get("skipped", 0),
+           sum(c.get(k, 0) for k in ("failed", "reboot_timeout", "unreachable",
+                                     "unknown_timeout"))))
+    left = c.get("not_attempted", 0) + c.get("not_in_hosts", 0)
+    if left:
+        say("Not touched: %d (see the results file)" % left)
 
 
 # ---------------------------------------------------------------------------
@@ -705,6 +800,8 @@ def main(argv=None):
                    help="reboot each host after apply, serialized (opt-in)")
     a.add_argument("--reboot-timeout", type=int, default=600,
                    help="seconds to wait for a host to return after reboot")
+    a.add_argument("--install-timeout", type=int, default=3600,
+                   help="seconds one host's install may take (default 3600)")
     a.add_argument("--results", default="patch_results.json")
     a.add_argument("-y", "--force", action="store_true",
                    help="skip per-host confirmation")

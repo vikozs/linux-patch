@@ -105,7 +105,9 @@ kernel or core libraries need a restart, and you decide what to do.
 
 `--reboot` opts in. Reboots are serialized: apply installs on a host, schedules
 its reboot, then waits (up to `--reboot-timeout`, default 600s) for the host to
-answer SSH again before moving to the next. If a host does not come back, the
+come back with a new boot id before moving to the next. A host is rebooted only
+when its install succeeded and changed something. The install itself may take up
+to `--install-timeout` (default 3600s). If a host does not come back, the
 reboot loop stops and the remaining hosts are left untouched, so a bad kernel
 never takes the whole fleet down at once.
 
