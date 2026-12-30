@@ -4,6 +4,37 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 semantic versioning.
 
+## [1.2.0] - 2026-12-30
+
+### Added
+- Exit code 3 when a host failed, was not reached or was left out, and 2 with a
+  short message for a missing file.
+- Results are written after every host, also when apply is interrupted.
+- The report lists every security advisory of a package. The severity shown for
+  the package is the highest one.
+- `not_applied` in the results, for packages of a failed install.
+- IPv6 addresses with a port in the host list: `[2001:db8::1]:2222`.
+
+### Changed
+- The prompt and the report name a host as in the host list. The name it reports
+  is shown next to it.
+- An unknown reboot state is shown as unknown, and hosts without advisory data are
+  listed under Errors.
+- Plan, results and report are readable by the owner only.
+
+### Fixed
+- Only packages that are still pending are installed. A planned package that was
+  removed since no longer makes the host fail.
+- The transaction id is recorded only if this run created it, so that a rollback
+  cannot undo an unrelated change.
+- Rows under "Obsoleting Packages" are not counted as updates, and a long package
+  name on a line of its own is not lost.
+- `python3` is not confused with `python3.11`.
+- Output that was cut off is no longer taken for a full answer.
+- `rollback` says why it failed, and refuses a `--txn` that is not a transaction id.
+- Control characters from a host stopped the report, and reached the terminal.
+- A host or user name that starts with `-` is refused.
+
 ## [1.1.0] - 2026-12-30
 
 ### Security
