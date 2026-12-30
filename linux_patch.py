@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-linux_patch.py — staged dnf patch management across a RHEL 9 fleet.
+linux_patch.py: staged dnf patch management across a RHEL 9 fleet.
 
 Fourth tool in the family (linux-audit, linux-harden, linux-diskspace). Reuses
 ssh_exec.py (transport) and xlsx_safe.py (Excel safety).
@@ -30,26 +30,29 @@ Safety
     fleet carries on.
 
 Run artifacts (plan JSON, xlsx) describe your infrastructure. Keep them out of
-version control — see .gitignore.
+version control, see .gitignore.
 """
 
 import argparse
-import concurrent.futures as cf
 import copy
 import datetime as _dt
 import json
+import os
 import re
+import stat
 import sys
 import time
 
 from ssh_exec import SSHConfig, host_label, parse_hosts, run_fleet, run_one
 
-__version__ = "1.1.0"
-BUILD = "2026-12-30.1.1.0"
+__version__ = "1.2.0"
+BUILD = "2026-12-30.1.2.0"
 
 PLAN_SCHEMA = "linux-patch.update-plan"
 RESULT_SCHEMA = "linux-patch.patch-result"
-SCHEMA_VERSION = "1.0"
+SCHEMA_VERSION = "1.1"
+
+EXIT_OK, EXIT_USAGE, EXIT_INCOMPLETE, EXIT_INTERRUPTED = 0, 2, 3, 130
 
 # ---------------------------------------------------------------------------
 # Remote collector
@@ -58,10 +61,23 @@ SCHEMA_VERSION = "1.0"
 # the parser never has to guess where dnf's chatter ends. dnf check-update
 # exits 100 when updates exist, so we swallow its rc explicitly.
 
-_SECTIONS = ("FACTS", "UPDATES", "SECURITY", "REBOOT", "HISTORY")
+# Rows of `check-update`: name.arch, version, repo. dnf puts a long name on a line
+# of its own, and ends with the packages that would replace others. Those rows
+# name installed packages, not updates.
+_ROWS = r"""rows() {
+  awk '/^Obsoleting/ {exit}
+       /^(Last|Security)/ {next}
+       NF==1 {held=$1; next}
+       held != "" && NF==2 {print held"|"$1"|"$2}
+       {held=""}
+       NF>=3 {print $1"|"$2"|"$3}'
+}
+"""
 
 DISCOVER_SCRIPT = r"""
 set -u
+export LC_ALL=C          # the output is parsed
+""" + _ROWS + r"""
 PM=dnf; command -v dnf >/dev/null 2>&1 || PM=yum
 echo "===FACTS==="
 echo "hostname=$(hostname -f 2>/dev/null || hostname)"
@@ -70,7 +86,7 @@ echo "pm=$PM"
 echo "===UPDATES==="
 # columns: name.arch  version-release  repo  (exit 100 = updates present)
 pending=$($PM -q check-update 2>/dev/null); check_rc=$?
-printf '%s\n' "$pending" | awk 'NF>=3 && $1 !~ /^Obsoleting|^Last|^Security/ {print $1"|"$2"|"$3}'
+printf '%s\n' "$pending" | rows
 echo "===SECURITY==="
 # advisory  severity/type  package.arch
 advisories=$($PM -q updateinfo list security 2>/dev/null); secinfo_rc=$?
@@ -109,6 +125,8 @@ def build_install_script(packages, security_only, do_reboot):
     sec = "--security " if security_only else ""
     # Space-joined, shell-quoted package names.
     pkgs = " ".join(_shquote(p) for p in packages)
+    if not packages:
+        raise ValueError("no packages to install")
     reboot = ""
     if do_reboot:
         # nohup so the reboot survives our ssh channel closing; delay lets our
@@ -119,33 +137,39 @@ def build_install_script(packages, security_only, do_reboot):
             '  nohup sh -c "sleep 3; systemctl reboot" >/dev/null 2>&1 &\n'
             'fi'
         )
-    if pkgs:
-        install = ("  $PM -y %supdate %s 2>&1\n  install_rc=$?" % (sec, pkgs))
-    else:
-        install = '  install_rc=0\n  echo "nothing to do"'
-    return r"""
-set -u
+    return "set -u\nexport LC_ALL=C          # the output is parsed\n" + _ROWS + r"""
 PM=dnf; command -v dnf >/dev/null 2>&1 || PM=yum
 last_txn() { $PM -q history list 2>/dev/null | awk '/^ *[0-9]+ / {print $1; exit}'; }
 echo "===BOOTID==="
 cat /proc/sys/kernel/random/boot_id 2>/dev/null
 echo "===PRECHECK==="
 # still-pending set, live
-pending=$($PM -q check-update 2>/dev/null); check_rc=$?
-printf '%%s\n' "$pending" | awk 'NF>=3 && $1 !~ /^Obsoleting|^Last/ {print $1}'
+pending=$($PM -q %(sec)scheck-update 2>/dev/null); check_rc=$?
+pending=$(printf '%%s\n' "$pending" | rows | cut -d'|' -f1)
+printf '%%s\n' "$pending"
+names=$(printf '%%s\n' "$pending" | sed 's/\.[^.]*$//')
+todo=()
+for p in %(pkgs)s; do
+  if printf '%%s\n' "$names" | grep -qxF -- "$p"; then todo+=("$p"); fi
+done
 txn_before=$(last_txn)
 echo "===INSTALL==="
-if [ "$check_rc" -eq 0 ] || [ "$check_rc" -eq 100 ]; then
-%(install)s
-else
+if [ "$check_rc" -ne 0 ] && [ "$check_rc" -ne 100 ]; then
   install_rc=1
   echo "check-update failed (rc $check_rc), nothing installed"
   $PM -q check-update 2>&1 >/dev/null | tail -n 3
+elif [ "${#todo[@]}" -eq 0 ]; then
+  install_rc=0
+  echo "nothing to do"
+else
+  $PM -y %(sec)supdate "${todo[@]}" </dev/null 2>&1
+  install_rc=$?
 fi
 echo "install_rc=$install_rc"
 echo "===TXN==="
 txn_after=$(last_txn)
-echo "$txn_after"
+# only a transaction of this run: this is what gets fed to rollback
+if [ "$txn_after" != "$txn_before" ]; then echo "$txn_after"; fi
 echo "===POSTREBOOT==="
 if command -v needs-restarting >/dev/null 2>&1; then
   if needs-restarting -r >/dev/null 2>&1; then echo "reboot_required=0"; else echo "reboot_required=1"; fi
@@ -153,7 +177,7 @@ else
   echo "reboot_required=unknown"
 fi%(reboot)s
 echo "===END==="
-""" % {"install": install, "reboot": reboot}
+""" % {"sec": sec, "pkgs": pkgs, "reboot": reboot}
 
 
 def build_rollback_script(txn):
@@ -161,12 +185,13 @@ def build_rollback_script(txn):
 set -u
 PM=dnf; command -v dnf >/dev/null 2>&1 || PM=yum
 echo "===ROLLBACK==="
-$PM -y history undo %(txn)s 2>&1
+$PM -y history undo %(txn)s </dev/null 2>&1
 echo "rollback_rc=$?"
 echo "===END==="
 """ % {"txn": _shquote(str(txn))}
 
 
+TXN_ID = re.compile(r"\d+|last(-\d+)?")
 RPM_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._+-]*")
 
 
@@ -177,7 +202,7 @@ def _shquote(s):
 
 
 # ---------------------------------------------------------------------------
-# Parsers (pure — fully unit tested against captured dnf output)
+# Parsers (pure, fully unit tested against captured dnf output)
 # ---------------------------------------------------------------------------
 
 def split_sections(stdout):
@@ -191,9 +216,8 @@ def split_sections(stdout):
         m = re.match(r"^===([A-Z-]+)===$", line.strip())
         if m:
             name = m.group(1)
-            cur = None if name == "END" else name
-            if cur is not None:
-                out.setdefault(cur, [])
+            cur = name
+            out.setdefault(cur, [])
             continue
         if cur is not None:
             out[cur].append(line)
@@ -220,14 +244,21 @@ def parse_updates(lines):
         if not na or not ver:
             continue
         name, _, arch = na.rpartition(".")
-        if not name:  # no dot — treat whole token as name
+        if not name:  # no dot: treat whole token as name
             name, arch = na, ""
         out.append({"name": name, "arch": arch, "version": ver, "repo": repo})
     return out
 
 
+SEVERITIES = ("Critical", "Important", "Moderate", "Low")
+
+
+def _severity_rank(sev):
+    return SEVERITIES.index(sev) if sev in SEVERITIES else len(SEVERITIES)
+
+
 def parse_security(lines):
-    """{package_name: (advisory, severity)} keyed by bare package name.
+    """{package_name: [(advisory, severity), ...]}, the most severe first.
 
     updateinfo rows look like: `RHSA-2024:1234 Important/Sec. openssl.x86_64`.
     Severity is the token before the first '/'.
@@ -245,8 +276,10 @@ def parse_security(lines):
         m = re.match(r"(.+)-\d[^-]*-\d[^-]*$", name)
         if m:
             name = m.group(1)
-        out[name] = (adv, sev)
-    return out
+        if (adv, sev) not in out.setdefault(name, []):
+            out[name].append((adv, sev))
+    return {n: sorted(advs, key=lambda x: _severity_rank(x[1]))
+            for n, advs in out.items()}
 
 
 def parse_reboot(lines):
@@ -275,6 +308,8 @@ def host_record(res):
     if not res.ok:
         return failed(res.error)
     sec = split_sections(res.stdout)
+    if "END" not in sec:
+        return failed("the output was cut off")
     facts = parse_facts(sec.get("FACTS", []))
     check = parse_facts(sec.get("CHECK", []))
     if check.get("check_rc", "0") not in ("0", "100"):
@@ -284,14 +319,14 @@ def host_record(res):
     updates = parse_updates(sec.get("UPDATES", []))
     secmap = parse_security(sec.get("SECURITY", []))
     for u in updates:
-        adv = secmap.get(u["name"])
-        u["security"] = bool(adv)
-        u["advisory"] = adv[0] if adv else None
-        u["severity"] = adv[1] if adv else None
+        advs = secmap.get(u["name"], [])
+        u["security"] = bool(advs)
+        u["advisory"], u["severity"] = advs[0] if advs else (None, None)
+        u["advisories"] = [{"id": i, "severity": s} for i, s in advs]
     nsec = sum(1 for u in updates if u["security"])
     return {
         "host": res.host,
-        "hostname": facts.get("hostname", res.host),
+        "hostname": facts.get("hostname") or res.host,
         "reachable": True,
         "error": None,
         "security_unknown": check.get("secinfo_rc", "0") != "0",
@@ -319,11 +354,10 @@ def parse_apply_result(res, planned):
     sec = split_sections(res.stdout)
     live_pending = {l.strip() for l in sec.get("PRECHECK", []) if l.strip()}
     planned_names = [p["name"] for p in planned]
-    # name may carry .arch in the pending set; match on bare name prefix
-    def still_pending(name):
-        return any(lp == name or lp.startswith(name + ".") for lp in live_pending)
-    eligible = [n for n in planned_names if still_pending(n)]
-    already = [n for n in planned_names if not still_pending(n)]
+    # rows are name.arch, and a name may have a dot of its own (python3.11)
+    live_names = {lp.rpartition(".")[0] for lp in live_pending}
+    eligible = [n for n in planned_names if n in live_names]
+    already = [n for n in planned_names if n not in live_names]
     install = sec.get("INSTALL", [])
     rc = None
     for line in install:
@@ -334,11 +368,16 @@ def parse_apply_result(res, planned):
     reboot_req = parse_reboot(sec.get("POSTREBOOT", []))
     rebooted = "REBOOT-SCHEDULED" in sec
     boot_id = next((l.strip() for l in sec.get("BOOTID", []) if l.strip()), None)
+    error = None
+    if "END" not in sec:
+        error = "the output was cut off"
+        rc = None
     status = "applied" if rc == 0 else "failed"
     if rc == 0 and not eligible:
         status = "already_current"
-    return {"host": res.host, "reachable": True, "error": None,
-            "status": status, "applied": eligible, "skipped_current": already,
+    return {"host": res.host, "reachable": True, "error": error,
+            "status": status, "applied": eligible if rc == 0 else [],
+            "not_applied": [] if rc == 0 else eligible, "skipped_current": already,
             "install_rc": rc, "txn": txn, "reboot_required": reboot_req,
             "rebooted": rebooted, "boot_id": boot_id,
             "detail": "\n".join(install).strip()[:4000]}
@@ -370,12 +409,31 @@ def build_plan(records, security_only=False):
             "updates_total": items,
             "updates_security": sec,
             "hosts_reboot_required": need_reboot,
+            "hosts_reboot_unknown": sum(1 for r in hosts_ok
+                                        if r["reboot_required"] is None),
+            "hosts_advisories_unknown": sum(1 for r in hosts_ok
+                                            if r.get("security_unknown")),
         },
         "hosts": records,
     }
 
 
+def make_private(path):
+    """Create `path` for the owner only, or take the others' rights away.
+
+    The files list what is missing on which host. Devices such as /dev/stdout are
+    left alone.
+    """
+    fd = os.open(path, os.O_CREAT | os.O_WRONLY, 0o600)
+    try:
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+
+
 def write_plan(path, plan):
+    make_private(path)
     with open(path, "w") as fh:
         json.dump(plan, fh, indent=2)
         fh.write("\n")
@@ -389,6 +447,14 @@ def load_plan(path):
         raise ValueError("%s is not valid JSON: %s" % (path, e))
     if not isinstance(plan, dict) or plan.get("schema") != PLAN_SCHEMA:
         raise ValueError("not a %s file: %s" % (PLAN_SCHEMA, path))
+    try:
+        ok = all(isinstance(h["host"], str) and h["host"]
+                 and all(isinstance(u["name"], str) for u in h["updates"])
+                 for h in plan["hosts"] if h["reachable"] or h["host"])
+    except (KeyError, TypeError):
+        ok = False
+    if not ok:
+        raise ValueError("%s is not a complete plan" % path)
     return plan
 
 
@@ -415,7 +481,7 @@ SEV_FILL = {
 def write_report(path, plan):
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
-    from xlsx_safe import guard, safe_sheet_name, sweep, verify
+    from xlsx_safe import clean, guard, safe_sheet_name, sweep, verify
 
     wb = Workbook()
     used = set()
@@ -432,35 +498,40 @@ def write_report(path, plan):
             c.alignment = Alignment(vertical="top", wrap_text=True)
         ws.freeze_panes = "A2"
 
+    def row(ws, values):
+        ws.append([clean(v) for v in values])
+        for c in ws[ws.max_row]:
+            guard(c)
+
+    # Hosts are named as in the host list: what a machine calls itself may be
+    # empty, or the same on two machines.
     hosts = plan["hosts"]
     ok = [h for h in hosts if h["reachable"]]
 
     # Summary
     ws = wb.active
     ws.title = safe_sheet_name("Summary", used)
-    header(ws, ["Host", "Distro", "Updates", "Security", "Reboot needed"])
+    header(ws, ["Host", "Reported name", "Distro", "Updates", "Security",
+                "Reboot needed"])
     for h in sorted(ok, key=lambda x: -x["counts"]["total"]):
-        ws.append([h["hostname"], h["facts"].get("distro", ""),
-                   h["counts"]["total"], h["counts"]["security"],
-                   "yes" if h["reboot_required"] else "no"])
-        for c in ws[ws.max_row]:
-            guard(c)
-        if h["counts"]["security"]:
-            ws.cell(ws.max_row, 4).fill = PatternFill("solid", fgColor=MED)
-            ws.cell(ws.max_row, 4).font = Font(color="FFFFFF")
-        if h["reboot_required"]:
-            ws.cell(ws.max_row, 5).fill = PatternFill("solid", fgColor=LOW)
+        row(ws, [h["host"], h["hostname"], h["facts"].get("distro", ""),
+                 h["counts"]["total"],
+                 "unknown" if h.get("security_unknown") else h["counts"]["security"],
+                 {True: "yes", False: "no"}.get(h["reboot_required"], "unknown")])
+        if h["counts"]["security"] or h.get("security_unknown"):
+            ws.cell(ws.max_row, 5).fill = PatternFill("solid", fgColor=MED)
+            ws.cell(ws.max_row, 5).font = Font(color="FFFFFF")
+        if h["reboot_required"] is not False:
+            ws.cell(ws.max_row, 6).fill = PatternFill("solid", fgColor=LOW)
 
     # Pending Updates
     ws = sheet("Pending Updates")
     header(ws, ["Host", "Package", "Arch", "Available", "Repo", "Security", "Severity"])
     for h in ok:
         for u in h["updates"]:
-            ws.append([h["hostname"], u["name"], u.get("arch", ""), u["version"],
-                       u.get("repo", ""), "yes" if u["security"] else "",
-                       u.get("severity") or ""])
-            for c in ws[ws.max_row]:
-                guard(c)
+            row(ws, [h["host"], u["name"], u.get("arch", ""), u["version"],
+                     u.get("repo", ""), "yes" if u["security"] else "",
+                     u.get("severity") or ""])
             if u["security"]:
                 fill, font = SEV_FILL.get(u.get("severity"), (MED, "FFFFFF"))
                 cell = ws.cell(ws.max_row, 6)
@@ -473,32 +544,29 @@ def write_report(path, plan):
     for h in ok:
         for u in h["updates"]:
             if u["security"]:
-                ws.append([h["hostname"], u.get("advisory") or "",
-                           u.get("severity") or "", u["name"], u["version"]])
-                for c in ws[ws.max_row]:
-                    guard(c)
+                for adv in u.get("advisories") or [
+                        {"id": u.get("advisory"), "severity": u.get("severity")}]:
+                    row(ws, [h["host"], adv["id"] or "", adv["severity"] or "",
+                             u["name"], u["version"]])
 
     # Reboot Required
     ws = sheet("Reboot Required")
     header(ws, ["Host", "Distro", "Pending updates"])
     for h in ok:
         if h["reboot_required"]:
-            ws.append([h["hostname"], h["facts"].get("distro", ""),
-                       h["counts"]["total"]])
-            for c in ws[ws.max_row]:
-                guard(c)
+            row(ws, [h["host"], h["facts"].get("distro", ""), h["counts"]["total"]])
 
     # Errors
     ws = sheet("Errors")
     header(ws, ["Host", "Error"])
     for h in hosts:
         if not h["reachable"]:
-            ws.append([h["host"], h.get("error") or "unreachable"])
-            for c in ws[ws.max_row]:
-                guard(c)
+            row(ws, [h["host"], h.get("error") or "unreachable"])
             for c in ws[ws.max_row]:
                 c.fill = PatternFill("solid", fgColor=HIGH)
                 c.font = Font(color="FFFFFF")
+        elif h.get("security_unknown"):
+            row(ws, [h["host"], "security advisory data was not available"])
 
     # About
     ws = sheet("About")
@@ -513,13 +581,13 @@ def write_report(path, plan):
         ("Updates total", s["updates_total"]),
         ("Security updates", s["updates_security"]),
         ("Hosts needing reboot", s["hosts_reboot_required"]),
+        ("Hosts with unknown reboot state", s.get("hosts_reboot_unknown", "")),
         ("Security-only plan", str(plan.get("options", {}).get("security_only", False))),
         ("Note", "check-update output is a candidate list; apply re-validates "
                  "against live state before installing."),
     ]
     for k, v in about:
-        ws.append([k, v])
-        guard(ws.cell(ws.max_row, 2))
+        row(ws, [k, v])
     ws.column_dimensions["A"].width = 22
     ws.column_dimensions["B"].width = 70
 
@@ -530,6 +598,7 @@ def write_report(path, plan):
                     w.column_dimensions[col].width or 0, 16)
 
     swept = sweep(wb)
+    make_private(path)
     wb.save(path)
     bad = verify(path)
     if bad:
@@ -541,12 +610,20 @@ def write_report(path, plan):
 # Orchestration
 # ---------------------------------------------------------------------------
 
+def printable(msg):
+    """Names and errors come from remote machines, so anything that could drive
+    the terminal is shown as an escape instead."""
+    return "".join(c if c.isprintable() or c == "\n"
+                   else c.encode("unicode_escape").decode() for c in str(msg))
+
+
 def say(msg):
-    print(msg, file=sys.stderr, flush=True)
+    print(printable(msg).encode("utf-8", "backslashreplace").decode(),
+          file=sys.stderr, flush=True)
 
 
 def do_discover(hosts, cfg, args):
-    say("linux-patch %s [build %s] — discover, %d host(s)"
+    say("linux-patch %s [build %s]: discover, %d host(s)"
         % (__version__, BUILD, len(hosts)))
     records = []
     for res in run_fleet(hosts, DISCOVER_SCRIPT, cfg, workers=args.workers):
@@ -554,9 +631,11 @@ def do_discover(hosts, cfg, args):
         records.append(rec)
         if rec["reachable"]:
             say("  %-40s %3d updates (%d security)%s"
-                % (rec["hostname"], rec["counts"]["total"],
-                   rec["counts"]["security"],
-                   "  reboot-required" if rec["reboot_required"] else ""))
+                % (res.host, rec["counts"]["total"], rec["counts"]["security"],
+                   {True: "  reboot-required", None: "  reboot state unknown"}.get(
+                       rec["reboot_required"], "")))
+            if rec["security_unknown"]:
+                say("    ERROR: security advisory data was not available")
         else:
             say("  %-40s FAILED: %s" % (res.host, rec["error"]))
     records.sort(key=lambda r: (not r["reachable"], -r["counts"]["total"]))
@@ -566,9 +645,10 @@ def do_discover(hosts, cfg, args):
     s = plan["summary"]
     say("\nPlan:   %s" % args.plan)
     say("Report: %s" % args.output)
-    say("Totals: %d updates across %d hosts, %d security, %d need reboot"
+    say("Totals: %d updates across %d hosts, %d security, %d need reboot, "
+        "%d reboot state unknown"
         % (s["updates_total"], s["hosts_reachable"], s["updates_security"],
-           s["hosts_reboot_required"]))
+           s["hosts_reboot_required"], s["hosts_reboot_unknown"]))
     return plan
 
 
@@ -576,7 +656,7 @@ def _confirm(prompt, force):
     if force:
         return True
     try:
-        return input(prompt + " [y/N] ").strip().lower() in ("y", "yes")
+        return input(printable(prompt) + " [y/N] ").strip().lower() in ("y", "yes")
     except EOFError:
         return False
 
@@ -613,13 +693,26 @@ def do_apply(plan, hosts, cfg, args):
     # A plan made with `discover --security` stays security-only.
     security = bool(args.security
                     or plan.get("options", {}).get("security_only"))
-    say("linux-patch %s [build %s] — apply%s%s"
+    say("linux-patch %s [build %s]: apply%s%s"
         % (__version__, BUILD, ", security-only" if security else "",
            ", reboot" if args.reboot else ""))
     by_label = {host_label(h): h for h in hosts}
     install_cfg = copy.copy(cfg)
     install_cfg.cmd_timeout = max(cfg.cmd_timeout, args.install_timeout)
     results = []
+    # Written first, so that a path that cannot be written stops the run here, and
+    # after every host, so that an interruption loses nothing.
+    _write_results(args.results, plan, results, mode="apply")
+    try:
+        _apply_hosts(plan, results, by_label, security, cfg, install_cfg, args)
+    finally:
+        _write_results(args.results, plan, results, mode="apply")
+        say("Results: %s" % args.results)
+        _summarize_apply(results)
+    return results
+
+
+def _apply_hosts(plan, results, by_label, security, cfg, install_cfg, args):
     reboot_aborted = False
     for rec in plan["hosts"]:
         if not rec["reachable"]:
@@ -638,24 +731,26 @@ def do_apply(plan, hosts, cfg, args):
         planned = rec["updates"]
         if security and rec.get("security_unknown"):
             say("  %-40s FAILED: advisory data was unavailable at discover"
-                % rec["hostname"])
+                % rec["host"])
             results.append(_untouched(rec, "failed",
                                       "security advisory data unavailable"))
             continue
         bad = [u["name"] for u in planned if not RPM_NAME.fullmatch(u["name"])]
         if bad:
             say("  %-40s FAILED: invalid package name in plan: %r"
-                % (rec["hostname"], bad[0]))
+                % (rec["host"], bad[0]))
             results.append(_untouched(rec, "failed",
                                       "invalid package name in plan"))
             continue
         if security:
             planned = [u for u in planned if u.get("security")]
         if not planned:
-            say("  %-40s nothing to apply" % rec["hostname"])
+            say("  %-40s nothing to apply" % rec["host"])
             continue
-        prompt = ("  Apply %d update(s) to %s%s?"
-                  % (len(planned), rec["hostname"],
+        name = rec.get("hostname") or rec["host"]
+        prompt = ("  Apply %d update(s) to %s%s%s?"
+                  % (len(planned), rec["host"],
+                     "" if name == host["target"] else " (calls itself %s)" % name,
                      " + reboot" if args.reboot else ""))
         if not _confirm(prompt, args.force):
             results.append({"host": rec["host"], "reachable": True,
@@ -665,33 +760,35 @@ def do_apply(plan, hosts, cfg, args):
             say("    skipped")
             continue
         do_reboot = bool(args.reboot)
-        script = build_install_script([p["name"] for p in planned],
+        # Written before the change: if this run dies now, its state is not known.
+        results.append(_untouched(rec, "interrupted"))
+        _write_results(args.results, plan, results, mode="apply")
+        script = build_install_script(sorted({p["name"] for p in planned}),
                                       security, do_reboot)
         res = run_one(host, script, install_cfg)
         out = parse_apply_result(res, planned)
-        results.append(out)
-        say("    %s: %s" % (rec["hostname"], out["status"]))
+        results[-1] = out
+        _write_results(args.results, plan, results, mode="apply")
+        say("    %s: %s%s" % (rec["host"], out["status"],
+                             ": %s" % out["error"] if out["error"] else ""))
         if do_reboot and out.get("rebooted"):
-            say("    waiting for %s to return..." % rec["hostname"])
+            say("    waiting for %s to return..." % rec["host"])
             if wait_for_host(host, cfg, out["boot_id"], timeout=args.reboot_timeout):
-                say("    %s is back" % rec["hostname"])
+                say("    %s is back" % rec["host"])
             else:
                 reboot_aborted = True
                 out["status"] = "reboot_timeout"
                 say("    %s did not return in %ds, stopping, remaining hosts untouched"
-                    % (rec["hostname"], args.reboot_timeout))
+                    % (rec["host"], args.reboot_timeout))
         elif do_reboot and out["status"] == "unknown_timeout":
             # The install may still be running and may still reboot the host.
             reboot_aborted = True
             say("    %s timed out in an unknown state, stopping, remaining "
-                "hosts untouched" % rec["hostname"])
-    _write_results(args.results, plan, results, mode="apply")
-    _summarize_apply(results)
-    return results
+                "hosts untouched" % rec["host"])
 
 
 def do_rollback(host_target, txn, hosts, cfg, args):
-    say("linux-patch %s [build %s] — rollback txn %s on %s"
+    say("linux-patch %s [build %s]: rollback txn %s on %s"
         % (__version__, BUILD, txn, host_target))
     host = next((h for h in hosts
                  if host_target in (host_label(h), h["target"])),
@@ -699,6 +796,8 @@ def do_rollback(host_target, txn, hosts, cfg, args):
     if not _confirm("  Undo transaction %s on %s?" % (txn, host_target), args.force):
         say("  aborted")
         return None
+    cfg = copy.copy(cfg)
+    cfg.cmd_timeout = max(cfg.cmd_timeout, args.install_timeout)
     res = run_one(host, build_rollback_script(txn), cfg)
     sec = split_sections(res.stdout)
     body = "\n".join(sec.get("ROLLBACK", []))
@@ -707,10 +806,12 @@ def do_rollback(host_target, txn, hosts, cfg, args):
     if m:
         rc = int(m.group(1))
     ok = res.ok and rc == 0
-    say("  %s (rc=%s)" % ("done" if ok else "FAILED", rc))
+    error = res.error or ("the output was cut off" if rc is None else None)
+    say("  done" if ok else "  FAILED: %s" % (error or "dnf returned %s" % rc))
     if body:
         say(body[:2000])
-    return {"host": host_target, "txn": txn, "ok": ok, "rc": rc, "detail": body}
+    return {"host": host_target, "txn": txn, "ok": ok, "rc": rc, "error": error,
+            "detail": body}
 
 
 def _write_results(path, plan, results, mode):
@@ -724,10 +825,14 @@ def _write_results(path, plan, results, mode):
                  "generator": plan.get("generator")},
         "hosts": results,
     }
+    make_private(path)
     with open(path, "w") as fh:
         json.dump(doc, fh, indent=2)
         fh.write("\n")
-    say("Results: %s" % path)
+
+
+# Statuses that mean the plan was not carried out as asked.
+FAILED = ("failed", "reboot_timeout", "unreachable", "unknown_timeout", "interrupted")
 
 
 def _summarize_apply(results):
@@ -736,8 +841,7 @@ def _summarize_apply(results):
     say("\nApplied: %d  already-current: %d  skipped: %d  failed: %d"
         % (c.get("applied", 0), c.get("already_current", 0),
            c.get("skipped", 0),
-           sum(c.get(k, 0) for k in ("failed", "reboot_timeout", "unreachable",
-                                     "unknown_timeout"))))
+           sum(c.get(k, 0) for k in FAILED)))
     left = c.get("not_attempted", 0) + c.get("not_in_hosts", 0)
     if left:
         say("Not touched: %d (see the results file)" % left)
@@ -809,7 +913,10 @@ def main(argv=None):
     r = sub.add_parser("rollback", help="undo one host's patch transaction")
     _add_conn_args(r)
     r.add_argument("--host", required=True)
-    r.add_argument("--txn", required=True)
+    r.add_argument("--txn", required=True,
+                   help="transaction id from the results of apply")
+    r.add_argument("--install-timeout", type=int, default=3600,
+                   help="seconds the undo may take (default 3600)")
     r.add_argument("-y", "--force", action="store_true")
 
     rp = sub.add_parser("report", help="re-render a plan to xlsx (no SSH)")
@@ -818,36 +925,39 @@ def main(argv=None):
 
     args = ap.parse_args(argv)
 
-    if args.cmd == "report":
-        try:
+    if args.cmd == "rollback" and not TXN_ID.fullmatch(args.txn):
+        ap.error("--txn is a transaction id, such as 48")
+    try:
+        if args.cmd == "report":
             plan = load_plan(args.plan)
-        except ValueError as e:
-            say("error: %s" % e)
-            return 2
-        write_report(args.output, plan)
-        say("Report: %s" % args.output)
-        return 0
+            try:
+                write_report(args.output, plan)
+            except (KeyError, TypeError, AttributeError) as e:
+                raise ValueError("%s is not a complete plan: %r" % (args.plan, e))
+            say("Report: %s" % args.output)
+            return EXIT_OK
 
-    hosts = []
-    if getattr(args, "hosts", None):
-        hosts = parse_hosts(args.hosts)
-    if args.cmd in ("discover", "apply") and not hosts:
-        ap.error("no hosts: pass -H/--hosts FILE")
-
-    cfg = build_cfg(args)
-
-    if args.cmd == "discover":
-        do_discover(hosts, cfg, args)
-    elif args.cmd == "apply":
-        try:
-            plan = load_plan(args.plan)
-        except ValueError as e:
-            say("error: %s" % e)
-            return 2
-        do_apply(plan, hosts, cfg, args)
-    elif args.cmd == "rollback":
-        do_rollback(args.host, args.txn, hosts, cfg, args)
-    return 0
+        plan = load_plan(args.plan) if args.cmd == "apply" else None
+        hosts = parse_hosts(args.hosts) if args.hosts else []
+        if args.cmd != "rollback" and not hosts:
+            ap.error("no hosts: pass -H/--hosts FILE")
+        cfg = build_cfg(args)
+        if args.cmd == "discover":
+            hosts = do_discover(hosts, cfg, args)["hosts"]
+            bad = any(not h["reachable"] or h["security_unknown"] for h in hosts)
+        elif args.cmd == "apply":
+            results = do_apply(plan, hosts, cfg, args)
+            bad = any(r["status"] in FAILED + ("not_attempted",) for r in results)
+        else:
+            done = do_rollback(args.host, args.txn, hosts, cfg, args)
+            bad = done is not None and not done["ok"]
+    except (OSError, RuntimeError, ValueError) as e:
+        say("error: %s" % e)
+        return EXIT_USAGE
+    except KeyboardInterrupt:
+        say("\ninterrupted")
+        return EXIT_INTERRUPTED
+    return EXIT_INCOMPLETE if bad else EXIT_OK
 
 
 if __name__ == "__main__":

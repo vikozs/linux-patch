@@ -24,7 +24,7 @@ transport (`ssh_exec.py`) and Excel safety layer (`xlsx_safe.py`).
 
 It never installs blindly. The discover plan is a candidate list; apply re-runs
 `check-update` and installs only the intersection of the plan and what is still
-pending.
+pending. It only connects to hosts in the `-H` list.
 
 ## Requirements
 
@@ -49,7 +49,7 @@ python3 linux_patch.py discover -H hosts.txt -u local.user \
 Review the report, then apply, confirming per host:
 
 ```
-python3 linux_patch.py apply --plan patch_plan.json -u local.user \
+python3 linux_patch.py apply --plan patch_plan.json -H hosts.txt -u local.user \
     --ask-ssh-pass --sudo-pass-same-as-ssh
 ```
 
@@ -60,11 +60,11 @@ python3 linux_patch.py apply --plan patch_plan.json --security --reboot \
     -H hosts.txt -u local.user --ask-ssh-pass --sudo-pass-same-as-ssh
 ```
 
-Undo a host's most recent patch transaction:
+Undo a patch transaction, with the id that apply wrote to the results:
 
 ```
 python3 linux_patch.py rollback --host web01.hostname.loc --txn 48 \
-    -u local.user --ask-ssh-pass --sudo-pass-same-as-ssh
+    -H hosts.txt -u local.user --ask-ssh-pass --sudo-pass-same-as-ssh
 ```
 
 Re-render an existing plan to Excel without touching the fleet:
@@ -115,26 +115,40 @@ never takes the whole fleet down at once.
 
 `patch_report.xlsx` sheets:
 
-- Summary: one row per host, update and security counts, reboot flag.
+- Summary: one row per host, update and security counts, and whether it needs a
+  reboot (yes, no or unknown). Hosts are named as in the host list; the name a
+  machine reports is a separate column.
 - Pending Updates: every update, with repo, whether it is a security fix, and
   severity.
-- Security Advisories: the security subset, by advisory id.
+- Security Advisories: the security subset, one row per advisory.
 - Reboot Required: hosts whose kernel or libraries need a restart.
-- Errors: hosts that could not be reached, with the ssh reason.
+- Errors: hosts that could not be reached, with the ssh reason, and hosts without
+  security advisory data.
 - About: tool version, build stamp, totals.
 
 `patch_plan.json` is the same data as structured input for `apply`. `apply`
 writes `patch_results.json` recording what was installed and the transaction id
-per host, which you feed to `rollback`.
+per host, which you feed to `rollback`. The id is empty when the run did not
+create a transaction. The file is written after every host, so an interrupted run
+leaves a record too.
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Done. Declined hosts and hosts outside the `-H` list do not count as errors |
+| 2 | Bad command line, or a file that cannot be read or written |
+| 3 | A host failed, was not reached, or was left out after a failed reboot |
+| 130 | Interrupted with Ctrl-C |
 
 ## Security considerations
 
 Run artifacts describe your fleet and what it is missing. `patch_plan.json`,
-`patch_results.json`, and the xlsx are gitignored for that reason. Do not commit
-them.
+`patch_results.json`, and the xlsx are gitignored for that reason, and readable by
+you only. Do not commit them.
 
-The remote scripts run under sudo. Package names from the plan are shell-quoted
-before they reach the install command, and untrusted strings written to the
+The remote scripts run under sudo. Package names from the plan are checked and
+shell-quoted before they reach the install command, and untrusted strings written to the
 report are neutralised so a hostile package name cannot become a spreadsheet
 formula.
 
