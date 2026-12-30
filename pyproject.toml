@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "linux-patch"
-version = "1.0.0"
+version = "1.1.0"
 description = "Staged dnf patch management across a RHEL 9 fleet. Discover pending updates, tag security advisories, apply with live re-validation and opt-in serialized reboots."
 readme = "README.md"
 requires-python = ">=3.9"
